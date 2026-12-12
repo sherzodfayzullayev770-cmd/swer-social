@@ -699,6 +699,17 @@ elif page == "👤 Profil":
                     UPDATE users SET bio=?,avatar=?
                     WHERE username=?
                     """, (bio_text, avatar_path, me))
+if st.button("Profilni saqlash"):
+    try:
+        with sqlite3.connect(DB) as db:
+            db.execute(
+                "UPDATE users SET bio = ? WHERE id = ?",
+                (new_bio, st.session_state.user_id)
+            )
 
-            st.success("Profil yangilandi!")
-st.rerun()
+        st.success("Profil yangilandi!")
+        st.rerun()
+
+    except Exception as e:
+        st.error(f"Xatolik: {e}")      
+
