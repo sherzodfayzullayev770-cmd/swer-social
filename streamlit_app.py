@@ -5,10 +5,7 @@ import hashlib
 import secrets
 import os
 from datetime import datetime, timedelta
-
-# =========================
-# SWER SOCIAL 3.0
-# =========================
+from contextlib import contextmanager
 
 st.set_page_config(
     page_title="SWER SOCIAL",
@@ -16,16 +13,24 @@ st.set_page_config(
     layout="wide"
 )
 
-DB = "swer_social.db"
-UPLOAD_DIR = "uploads"
+DB = "swer_social_v3.db"
+UPLOAD_DIR = "swer_uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-# =========================
-# DATABASE
-# =========================
 
+@contextmanager
 def conn():
-    return sqlite3.connect(DB, timeout=20)
+    db = sqlite3.connect(DB, timeout=30)
+    db.execute("PRAGMA foreign_keys=ON")
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
 
 def init_db():
     with conn() as db:
@@ -35,13 +40,14 @@ def init_db():
             username TEXT UNIQUE NOT NULL,
             password TEXT NOT NULL,
             bio TEXT DEFAULT '',
-            avatar TEXT DEFAULT ''
+            avatar TEXT DEFAULT '',
+            created TEXT
         );
 
         CREATE TABLE IF NOT EXISTS posts(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            text TEXT,
+            user_id INTEGER NOT NULL,
+            text TEXT DEFAULT '',
             media TEXT DEFAULT '',
             media_type TEXT DEFAULT '',
             created TEXT
@@ -49,153 +55,158 @@ def init_db():
 
         CREATE TABLE IF NOT EXISTS likes(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            post_id INTEGER,
-            user_id INTEGER,
+            post_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
             UNIQUE(post_id,user_id)
         );
 
         CREATE TABLE IF NOT EXISTS comments(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            post_id INTEGER,
-            user_id INTEGER,
-            text TEXT,
+            post_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            text TEXT NOT NULL,
             created TEXT
         );
 
         CREATE TABLE IF NOT EXISTS follows(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            follower_id INTEGER,
-            following_id INTEGER,
+            follower_id INTEGER NOT NULL,
+            following_id INTEGER NOT NULL,
             UNIQUE(follower_id,following_id)
         );
 
         CREATE TABLE IF NOT EXISTS messages(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            sender_id INTEGER,
-            receiver_id INTEGER,
-            text TEXT,
+            sender_id INTEGER NOT NULL,
+            receiver_id INTEGER NOT NULL,
+            text TEXT NOT NULL,
             created TEXT
         );
 
         CREATE TABLE IF NOT EXISTS stories(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            media TEXT,
-            media_type TEXT,
+            user_id INTEGER NOT NULL,
+            media TEXT NOT NULL,
+            media_type TEXT NOT NULL,
             created TEXT
         );
 
         CREATE TABLE IF NOT EXISTS notifications(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            message TEXT,
-            created TEXT
+            user_id INTEGER NOT NULL,
+            message TEXT NOT NULL,
+            created TEXT,
+            seen INTEGER DEFAULT 0
         );
         """)
 
-        # Eski ma'lumotlar bazasi bilan moslashtirish
-        for table, column, definition in [
-            ("users", "bio", "TEXT DEFAULT ''"),
-            ("users", "avatar", "TEXT DEFAULT ''"),
-            ("posts", "media", "TEXT DEFAULT ''"),
-            ("posts", "media_type", "TEXT DEFAULT ''"),
-            ("stories", "media", "TEXT DEFAULT ''"),
-            ("stories", "media_type", "TEXT DEFAULT ''")
-        ]:
-            columns = [
-                row[1] for row in db.execute(
-                    f"PRAGMA table_info({table})"
-                ).fetchall()
-            ]
-            if column not in columns:
-                db.execute(
-                    f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
-                )
 
 init_db()
 
-# =========================
-# HELPERS
-# =========================
 
-def hash_password(password, salt=None):
-    salt = salt or secrets.token_hex(16)
+def make_password(password):
+    salt = secrets.token_hex(16)
     hashed = hashlib.pbkdf2_hmac(
         "sha256",
-        password.encode(),
-        salt.encode(),
+        password.encode("utf-8"),
+        salt.encode("utf-8"),
         200000
     ).hex()
     return salt + ":" + hashed
 
+
 def check_password(password, saved):
     try:
         salt, old_hash = saved.split(":")
-        return secrets.compare_digest(
-            hash_password(password, salt).split(":")[1],
-            old_hash
-        )
+        new_hash = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            salt.encode("utf-8"),
+            200000
+        ).hex()
+        return secrets.compare_digest(new_hash, old_hash)
     except Exception:
         return False
 
-def save_upload(upload, folder):
-    if upload is None:
-        return ""
 
-    ext = os.path.splitext(upload.name)[1].lower()
-    allowed = {
-        ".jpg", ".jpeg", ".png", ".webp",
-        ".mp4", ".mov", ".webm"
-    }
-
-    if ext not in allowed:
-        st.error("Bu fayl turi qo‘llab-quvvatlanmaydi.")
-        return ""
-
-    if upload.size > 50 * 1024 * 1024:
-        st.error("Fayl hajmi 50 MB dan oshmasligi kerak.")
-        return ""
-
-    name = secrets.token_hex(12) + ext
-    path = os.path.join(folder, name)
-
-    with open(path, "wb") as f:
-        f.write(upload.getbuffer())
-
-    return path
-
-def user_info(user_id):
+def get_user(user_id):
     with conn() as db:
         return db.execute(
             "SELECT id,username,bio,avatar FROM users WHERE id=?",
             (user_id,)
         ).fetchone()
 
-def notify(user_id, message):
+
+def save_upload(upload):
+    if upload is None:
+        return "", ""
+
+    ext = os.path.splitext(upload.name)[1].lower()
+    images = [".jpg", ".jpeg", ".png", ".webp"]
+    videos = [".mp4", ".mov", ".webm"]
+
+    if ext not in images + videos:
+        st.error("Bu fayl turi qo‘llab-quvvatlanmaydi.")
+        return "", ""
+
+    if upload.size > 50 * 1024 * 1024:
+        st.error("Fayl 50 MB dan katta.")
+        return "", ""
+
+    filename = secrets.token_hex(16) + ext
+    path = os.path.join(UPLOAD_DIR, filename)
+
+    with open(path, "wb") as file:
+        file.write(upload.getbuffer())
+
+    kind = "video" if ext in videos else "image"
+    return path, kind
+
+
+def show_media(path, kind):
+    if not path or not os.path.exists(path):
+        return
+
+    if kind == "video":
+        st.video(path)
+    elif kind == "image":
+        st.image(path, use_container_width=True)
+
+
+def send_notification(user_id, message):
     with conn() as db:
         db.execute(
-            "INSERT INTO notifications(user_id,message,created) VALUES(?,?,?)",
+            """INSERT INTO notifications(user_id,message,created)
+               VALUES(?,?,?)""",
             (user_id, message, datetime.now().isoformat())
         )
 
-def is_following(me, other):
+
+def following(me, other):
+    with conn() as db:
+        result = db.execute(
+            """SELECT id FROM follows
+               WHERE follower_id=? AND following_id=?""",
+            (me, other)
+        ).fetchone()
+    return result is not None
+
+
+def count_followers(user_id):
     with conn() as db:
         return db.execute(
-            "SELECT 1 FROM follows WHERE follower_id=? AND following_id=?",
-            (me, other)
-        ).fetchone() is not None
+            "SELECT COUNT(*) FROM follows WHERE following_id=?",
+            (user_id,)
+        ).fetchone()[0]
 
-def show_media(path, media_type):
-    if not path or not os.path.exists(path):
-        return
-    if media_type == "video":
-        st.video(path)
-    else:
-        st.image(path, use_container_width=True)
 
-# =========================
-# SESSION
-# =========================
+def count_following(user_id):
+    with conn() as db:
+        return db.execute(
+            "SELECT COUNT(*) FROM follows WHERE follower_id=?",
+            (user_id,)
+        ).fetchone()[0]
+
 
 if "user_id" not in st.session_state:
     st.session_state.user_id = None
@@ -203,503 +214,828 @@ if "user_id" not in st.session_state:
 if "page" not in st.session_state:
     st.session_state.page = "Bosh sahifa"
 
-if "chat_user" not in st.session_state:
-    st.session_state.chat_user = None
+if "profile_id" not in st.session_state:
+    st.session_state.profile_id = None
 
-# =========================
-# DESIGN
-# =========================
+if "chat_id" not in st.session_state:
+    st.session_state.chat_id = None
+
 
 st.markdown("""
 <style>
 .stApp {
-    background: #080808;
+    background-color: #080808;
     color: white;
 }
 [data-testid="stSidebar"] {
-    background: #111111;
+    background-color: #111111;
 }
-h1,h2,h3,p,label {
+h1,h2,h3,h4,p,label {
     color: white !important;
 }
 .stButton button {
     background: #202020;
     color: white;
-    border: 1px solid #555;
+    border: 1px solid #444;
     border-radius: 12px;
-    width: 100%;
+    min-height: 40px;
 }
 .stButton button:hover {
-    background: #333;
+    background: #383838;
     border-color: white;
 }
-input, textarea {
-    background: #151515 !important;
-    color: white !important;
+[data-testid="stMetric"] {
+    background: #151515;
+    padding: 12px;
+    border-radius: 12px;
 }
-.post-card {
-    background: #141414;
-    padding: 16px;
-    border-radius: 15px;
-    border: 1px solid #292929;
-    margin-bottom: 12px;
+hr {
+    border-color: #333;
 }
 </style>
 """, unsafe_allow_html=True)
-
-# =========================
-# LOGIN
-# =========================
+# ==============================
+# SWER SOCIAL 3.0 — 2-QISM
+# ==============================
 
 st.title("⚡ SWER SOCIAL")
-st.caption("Your social world.")
+st.caption("Do‘stlar bilan bog‘laning va yangiliklarni ulashing")
 
+# RO‘YXATDAN O‘TISH VA KIRISH
 if st.session_state.user_id is None:
-    login_tab, register_tab = st.tabs(
-        ["Kirish", "Ro‘yxatdan o‘tish"]
-    )
 
-    with login_tab:
-        username = st.text_input("Foydalanuvchi nomi", key="login_name")
-        password = st.text_input(
-            "Parol", type="password", key="login_password"
+    tab1, tab2 = st.tabs(["Kirish", "Ro‘yxatdan o‘tish"])
+
+    with tab1:
+        st.subheader("Hisobingizga kiring")
+        login_user = st.text_input("Login", key="login_user")
+        login_pass = st.text_input(
+            "Parol", type="password", key="login_pass"
         )
 
-        if st.button("Kirish", key="login_button"):
+        if st.button("Kirish", use_container_width=True):
             with conn() as db:
-                user = db.execute(
-                    "SELECT id,password FROM users WHERE username=?",
-                    (username.strip(),)
+                result = db.execute(
+                    "SELECT id, password FROM users WHERE username=?",
+                    (login_user.strip(),)
                 ).fetchone()
 
-            if user and check_password(password, user[1]):
-                st.session_state.user_id = user[0]
+            if result and check_password(login_pass, result[1]):
+                st.session_state.user_id = result[0]
+                st.session_state.page = "🏠 Bosh sahifa"
                 st.rerun()
             else:
                 st.error("Login yoki parol noto‘g‘ri.")
 
-    with register_tab:
-        new_username = st.text_input("Yangi username")
-        new_password = st.text_input(
-            "Yangi parol", type="password"
+    with tab2:
+        st.subheader("Yangi hisob yaratish")
+        new_user = st.text_input("Yangi login", key="new_user")
+        new_pass = st.text_input(
+            "Yangi parol", type="password", key="new_pass"
         )
-        repeat_password = st.text_input(
-            "Parolni takrorlang", type="password"
+        confirm_pass = st.text_input(
+            "Parolni takrorlang", type="password", key="confirm_pass"
         )
 
-        if st.button("Hisob yaratish"):
-            if not new_username.strip() or len(new_password) < 6:
-                st.error("Username kiriting va kamida 6 belgili parol tanlang.")
-            elif new_password != repeat_password:
-                st.error("Parollar mos emas.")
+        if st.button("Hisob yaratish", use_container_width=True):
+            if not new_user.strip() or not new_pass:
+                st.warning("Barcha maydonlarni to‘ldiring.")
+            elif len(new_user.strip()) < 3:
+                st.warning("Login kamida 3 ta belgidan iborat bo‘lsin.")
+            elif len(new_pass) < 6:
+                st.warning("Parol kamida 6 ta belgidan iborat bo‘lsin.")
+            elif new_pass != confirm_pass:
+                st.error("Parollar bir xil emas.")
             else:
                 try:
                     with conn() as db:
                         db.execute(
-                            "INSERT INTO users(username,password) VALUES(?,?)",
+                            """INSERT INTO users
+                            (username, password, display_name, bio, avatar)
+                            VALUES (?, ?, ?, ?, ?)""",
                             (
-                                new_username.strip(),
-                                hash_password(new_password)
+                                new_user.strip(),
+                                make_password(new_pass),
+                                new_user.strip(),
+                                "",
+                                ""
                             )
                         )
-                    st.success("Hisob yaratildi. Endi tizimga kiring.")
+                    st.success("Hisob yaratildi! Endi kiring.")
                 except sqlite3.IntegrityError:
-                    st.error("Bu username band.")
+                    st.error("Bu login band. Boshqa login tanlang.")
 
     st.stop()
 
-# =========================
-# CURRENT USER
-# =========================
 
-me = user_info(st.session_state.user_id)
+# FOYDALANUVCHI MA’LUMOTLARI
+me = get_user(st.session_state.user_id)
 
 if not me:
     st.session_state.user_id = None
     st.rerun()
 
-my_id, my_name, my_bio, my_avatar = me
+my_id = me["id"]
+my_name = me["username"]
+my_bio = me["bio"] or ""
+my_avatar = me["avatar"] or ""
 
-# =========================
-# SIDEBAR
-# =========================
 
+# YON MENYU
 with st.sidebar:
-    st.title("⚡ SWER")
-    st.caption("SOCIAL 3.0")
+    st.markdown("## ⚡ SWER SOCIAL")
+    st.caption("Sizning ijtimoiy tarmog‘ingiz")
 
-    if my_avatar and os.path.exists(my_avatar):
-        st.image(my_avatar, width=100)
-
-    st.write("@" + my_name)
-
-    pages = [
-        "Bosh sahifa",
-        "Stories",
-        "Qidiruv",
-        "Post yaratish",
-        "Profil",
-        "Chat",
-        "Bildirishnomalar"
+    menu_items = [
+        "🏠 Bosh sahifa",
+        "➕ Post yaratish",
+        "👤 Profilim",
+        "🔎 Qidiruv",
+        "📸 Hikoyalar",
+        "💬 Xabarlar",
+        "🔔 Bildirishnomalar"
     ]
 
-    for page in pages:
-        if st.button(page, key="nav_" + page):
-            st.session_state.page = page
-            st.rerun()
+    selected_page = st.radio(
+        "Menyu",
+        menu_items,
+        key="main_menu"
+    )
+
+    st.session_state.page = selected_page
 
     st.divider()
+    st.write("👤", my_name)
 
-    if st.button("Chiqish"):
+    if st.button("Chiqish", use_container_width=True):
         st.session_state.user_id = None
+        st.session_state.page = "🏠 Bosh sahifa"
         st.rerun()
+
 
 page = st.session_state.page
 
-# =========================
-# HOME
-# =========================
 
-if page == "Bosh sahifa":
-    st.header("🏠 Bosh sahifa")
+# ==============================
+# BOSH SAHIFA
+# ==============================
 
-    with conn() as db:
-        posts = db.execute("""
-            SELECT posts.id,posts.user_id,posts.text,
-                   posts.media,posts.media_type,posts.created,
-                   users.username,users.avatar
-            FROM posts
-            JOIN users ON users.id=posts.user_id
-            ORDER BY posts.id DESC
-        """).fetchall()
+if page == "🏠 Bosh sahifa":
 
-    for post in posts:
-        pid, uid, text, media, media_type, created, username, avatar = post
+    st.subheader("🏠 Yangiliklar")
 
-        with st.container(border=True):
-            st.subheader("@" + username)
-            if avatar and os.path.exists(avatar):
-                st.image(avatar, width=55)
-
-            st.write(text)
-            show_media(media, media_type)
-
-            with conn() as db:
-                liked = db.execute(
-                    "SELECT 1 FROM likes WHERE post_id=? AND user_id=?",
-                    (pid, my_id)
-                ).fetchone()
-
-                likes_count = db.execute(
-                    "SELECT COUNT(*) FROM likes WHERE post_id=?",
-                    (pid,)
-                ).fetchone()[0]
-
-            col1, col2 = st.columns(2)
-
-            with col1:
-                if st.button(
-                    ("❤️" if liked else "🤍") + f" {likes_count}",
-                    key=f"like_{pid}"
-                ):
-                    with conn() as db:
-                        if liked:
-                            db.execute(
-                                "DELETE FROM likes WHERE post_id=? AND user_id=?",
-                                (pid, my_id)
-                            )
-                        else:
-                            db.execute(
-                                "INSERT OR IGNORE INTO likes(post_id,user_id) VALUES(?,?)",
-                                (pid, my_id)
-                            )
-                            if uid != my_id:
-                                notify(uid, f"@{my_name} postingizga layk bosdi.")
-                    st.rerun()
-
-            with col2:
-                if uid != my_id:
-                    if st.button("Profil", key=f"profile_{pid}"):
-                        st.session_state.view_profile = uid
-                        st.session_state.page = "Profil"
-                        st.rerun()
-
-            with st.expander("Izohlar"):
-                with conn() as db:
-                    comments = db.execute("""
-                        SELECT comments.text,users.username
-                        FROM comments
-                        JOIN users ON users.id=comments.user_id
-                        WHERE comments.post_id=?
-                        ORDER BY comments.id
-                    """, (pid,)).fetchall()
-
-                for comment, author in comments:
-                    st.write(f"**@{author}:** {comment}")
-
-                comment_text = st.text_input(
-                    "Izoh yozing", key=f"comment_text_{pid}"
-                )
-
-                if st.button("Yuborish", key=f"comment_send_{pid}"):
-                    if comment_text.strip():
-                        with conn() as db:
-                            db.execute(
-                                "INSERT INTO comments(post_id,user_id,text,created) VALUES(?,?,?,?)",
-                                (
-                                    pid, my_id, comment_text.strip(),
-                                    datetime.now().isoformat()
-                                )
-                            )
-                        if uid != my_id:
-                            notify(uid, f"@{my_name} postingizga izoh yozdi.")
-                        st.rerun()
-
-# =========================
-# CREATE POST
-# =========================
-
-elif page == "Post yaratish":
-    st.header("➕ Yangi post")
-
-    post_text = st.text_area("Nima haqida yozmoqchisiz?")
-    upload = st.file_uploader(
-        "Rasm yoki video tanlang",
-        type=["jpg", "jpeg", "png", "webp", "mp4", "mov", "webm"]
-    )
-
-    if st.button("Post joylash"):
-        media = save_upload(upload, UPLOAD_DIR) if upload else ""
-        media_type = (
-            "video" if media.lower().endswith(
-                (".mp4", ".mov", ".webm")
-            ) else "image"
-        ) if media else ""
-
-        if not post_text.strip() and not media:
-            st.warning("Matn yoki media qo‘shing.")
-        else:
-            with conn() as db:
-                db.execute("""
-                    INSERT INTO posts(user_id,text,media,media_type,created)
-                    VALUES(?,?,?,?,?)
-                """, (
-                    my_id, post_text, media, media_type,
-                    datetime.now().isoformat()
-                ))
-            st.success("Post joylandi!")
-            st.rerun()
-
-# =========================
-# PROFILE
-# =========================
-
-elif page == "Profil":
-    target_id = st.session_state.get("view_profile", my_id)
-    profile = user_info(target_id)
-
-    if not profile:
-        st.error("Profil topilmadi.")
-        st.stop()
-
-    uid, username, bio, avatar = profile
-
-    st.header("👤 @" + username)
-
-    if avatar and os.path.exists(avatar):
-        st.image(avatar, width=150)
-
-    st.write(bio or "Hozircha bio yo‘q.")
-
-    if uid != my_id:
-        if is_following(my_id, uid):
-            if st.button("Obunani bekor qilish"):
-                with conn() as db:
-                    db.execute(
-                        "DELETE FROM follows WHERE follower_id=? AND following_id=?",
-                        (my_id, uid)
-                    )
-                st.rerun()
-        else:
-            if st.button("➕ Obuna bo‘lish"):
-                with conn() as db:
-                    db.execute(
-                        "INSERT OR IGNORE INTO follows(follower_id,following_id) VALUES(?,?)",
-                        (my_id, uid)
-                    )
-                notify(uid, f"@{my_name} sizga obuna bo‘ldi.")
-                st.rerun()
-
-        if st.button("Xabar yozish"):
-            st.session_state.chat_user = uid
-            st.session_state.page = "Chat"
-            st.rerun()
-
-    else:
-        st.subheader("Profilni tahrirlash")
-
-        new_bio = st.text_area("Bio", value=bio or "")
-        avatar_upload = st.file_uploader(
-            "Profil rasmi",
-            type=["jpg", "jpeg", "png", "webp"]
+    with st.container(border=True):
+        st.markdown("### Yangi post")
+        quick_caption = st.text_input(
+            "Nima yangilik?",
+            key="quick_caption"
+        )
+        quick_file = st.file_uploader(
+            "Rasm yoki video",
+            type=["jpg", "jpeg", "png", "webp", "mp4", "mov", "webm"],
+            key="quick_file"
         )
 
-        if st.button("Profilni saqlash"):
-            new_avatar = (
-                save_upload(avatar_upload, UPLOAD_DIR)
-                if avatar_upload else avatar
-            )
+        if st.button("Ulashish", use_container_width=True):
+            if quick_file is None:
+                st.warning("Post uchun rasm yoki video tanlang.")
+            else:
+                saved_path, media_type = save_upload(quick_file)
+
+                if saved_path:
+                    with conn() as db:
+                        db.execute(
+                            """INSERT INTO posts
+                            (user_id, caption, media, media_type)
+                            VALUES (?, ?, ?, ?)""",
+                            (my_id, quick_caption, saved_path, media_type)
+                        )
+                    st.success("Postingiz joylandi!")
+                    st.rerun()
+
+    st.divider()
+
+    with conn() as db:
+        posts = db.execute(
+            """
+            SELECT
+                posts.id,
+                posts.user_id,
+                posts.caption,
+                posts.media,
+                posts.media_type,
+                posts.created_at,
+                users.username,
+                users.avatar
+            FROM posts
+            JOIN users ON users.id = posts.user_id
+            ORDER BY posts.id DESC
+            LIMIT 50
+            """
+        ).fetchall()
+
+    if not posts:
+        st.info("Hozircha postlar yo‘q. Birinchi postni joylang!")
+
+    for post in posts:
+        post_id = post[0]
+        author_id = post[1]
+        caption = post[2] or ""
+        media = post[3]
+        media_type = post[4]
+        created_at = post[5]
+        author_name = post[6]
+        author_avatar = post[7]
+
+        with st.container(border=True):
+
+            col1, col2 = st.columns([1, 5])
+
+            with col1:
+                if author_avatar and os.path.exists(author_avatar):
+                    st.image(author_avatar, width=55)
+                else:
+                    st.markdown("👤")
+
+            with col2:
+                if st.button(
+                    "@" + author_name,
+                    key=f"profile_{post_id}"
+                ):
+                    st.session_state.profile_id = author_id
+                    st.session_state.page = "👤 Profilim"
+                    st.rerun()
+
+                st.caption(str(created_at or ""))
+
+            if caption:
+                st.write(caption)
+
+            if media and os.path.exists(media):
+                show_media(media, media_type)
+
+            with conn() as db:
+                like_count = db.execute(
+                    "SELECT COUNT(*) FROM likes WHERE post_id=?",
+                    (post_id,)
+                ).fetchone()[0]
+
+                already_liked = db.execute(
+                    "SELECT id FROM likes WHERE post_id=? AND user_id=?",
+                    (post_id, my_id)
+                ).fetchone()
+
+                comments = db.execute(
+                    """
+                    SELECT comments.text, users.username
+                    FROM comments
+                    JOIN users ON users.id = comments.user_id
+                    WHERE comments.post_id=?
+                    ORDER BY comments.id ASC
+                    """,
+                    (post_id,)
+                ).fetchall()
+
+            like_col, comment_col = st.columns(2)
+
+            with like_col:
+                if already_liked:
+                    if st.button(
+                        f"❤️ {like_count} Yoqdi",
+                        key=f"unlike_{post_id}"
+                    ):
+                        with conn() as db:
+                            db.execute(
+                                "DELETE FROM likes WHERE post_id=? AND user_id=?",
+                                (post_id, my_id)
+                            )
+                        st.rerun()
+                else:
+                    if st.button(
+                        f"🤍 {like_count} Yoqdi",
+                        key=f"like_{post_id}"
+                    ):
+                        with conn() as db:
+                            db.execute(
+                                "INSERT INTO likes (post_id, user_id) VALUES (?, ?)",
+                                (post_id, my_id)
+                            )
+
+                        if author_id != my_id:
+                            send_notification(
+                                author_id,
+                                my_name + " postingizga layk bosdi."
+                            )
+                        st.rerun()
+
+            with comment_col:
+                st.write(f"💬 {len(comments)} izoh")
+
+            with st.expander("Izohlarni ko‘rish va yozish"):
+                for comment_text, comment_user in comments:
+                    st.write(f"**@{comment_user}:** {comment_text}")
+
+                new_comment = st.text_input(
+                    "Izoh yozing",
+                    key=f"comment_text_{post_id}"
+                )
+
+                if st.button(
+                    "Yuborish",
+                    key=f"send_comment_{post_id}"
+                ):
+                    if new_comment.strip():
+                        with conn() as db:
+                            db.execute(
+                                """INSERT INTO comments
+                                (post_id, user_id, text)
+                                VALUES (?, ?, ?)""",
+                                (post_id, my_id, new_comment.strip())
+                            )
+
+                        if author_id != my_id:
+                            send_notification(
+                                author_id,
+                                my_name + " postingizga izoh yozdi."
+                            )
+                        st.rerun()
+
+            if author_id == my_id:
+                if st.button(
+                    "🗑 Postni o‘chirish",
+                    key=f"delete_post_{post_id}"
+                ):
+                    with conn() as db:
+                        db.execute(
+                            "DELETE FROM likes WHERE post_id=?",
+                            (post_id,)
+                        )
+                        db.execute(
+                            "DELETE FROM comments WHERE post_id=?",
+                            (post_id,)
+                        )
+                        db.execute(
+                            "DELETE FROM posts WHERE id=? AND user_id=?",
+                            (post_id, my_id)
+                        )
+                    st.success("Post o‘chirildi.")
+                    st.rerun()
+
+
+# ==============================
+# 2-QISM TUGADI
+# ==============================
+# ==============================
+# SWER SOCIAL 3.0 — 3-QISM
+# ==============================
+
+
+# ==============================
+# POST YARATISH
+# ==============================
+
+if page == "➕ Post yaratish":
+
+    st.subheader("➕ Yangi post")
+
+    caption = st.text_area(
+        "Nima haqida yozmoqchisiz?",
+        placeholder="Yangiliklaringizni yozing..."
+    )
+
+    upload = st.file_uploader(
+        "Rasm yoki video tanlang",
+        type=["jpg", "jpeg", "png", "webp", "mp4", "mov", "webm"],
+        key="new_post_upload"
+    )
+
+    if st.button("🚀 Postni joylash", use_container_width=True):
+
+        if not caption.strip() and upload is None:
+            st.warning("Matn yoki media tanlang.")
+        else:
+            media_path = ""
+            media_type = ""
+
+            if upload is not None:
+                media_path, media_type = save_upload(upload)
 
             with conn() as db:
                 db.execute(
-                    "UPDATE users SET bio=?,avatar=? WHERE id=?",
-                    (new_bio, new_avatar, my_id)
+                    """
+                    INSERT INTO posts
+                    (user_id, text, media, media_type)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (my_id, caption.strip(), media_path, media_type)
                 )
 
-            st.success("Profil yangilandi!")
+            st.success("Postingiz joylandi!")
             st.rerun()
 
-    with conn() as db:
-        followers = db.execute(
-            "SELECT COUNT(*) FROM follows WHERE following_id=?",
-            (uid,)
-        ).fetchone()[0]
 
-        following = db.execute(
-            "SELECT COUNT(*) FROM follows WHERE follower_id=?",
-            (uid,)
-        ).fetchone()[0]
+# ==============================
+# PROFIL
+# ==============================
 
-        user_posts = db.execute(
-            "SELECT id,text,media,media_type FROM posts WHERE user_id=? ORDER BY id DESC",
-            (uid,)
-        ).fetchall()
+if page == "👤 Profilim":
 
-    a, b, c = st.columns(3)
-    a.metric("Postlar", len(user_posts))
-    b.metric("Obunachilar", followers)
-    c.metric("Obunalar", following)
-
-    st.subheader("Postlari")
-    for pid, text, media, media_type in user_posts:
-        with st.container(border=True):
-            st.write(text)
-            show_media(media, media_type)
-
-# =========================
-# SEARCH
-# =========================
-
-elif page == "Qidiruv":
-    st.header("🔎 Foydalanuvchilar")
-
-    search = st.text_input("Username qidiring")
+    profile_id = st.session_state.profile_id or my_id
 
     with conn() as db:
-        if search.strip():
-            users = db.execute(
-                "SELECT id,username,bio FROM users WHERE username LIKE ? AND id<>?",
-                ("%" + search.strip() + "%", my_id)
-            ).fetchall()
+        profile_data = db.execute(
+            """
+            SELECT id, username, bio, avatar
+            FROM users
+            WHERE id=?
+            """,
+            (profile_id,)
+        ).fetchone()
+
+    if not profile_data:
+        st.error("Foydalanuvchi topilmadi.")
+    else:
+        profile_user_id = profile_data[0]
+        profile_name = profile_data[1]
+        profile_bio = profile_data[2] or ""
+        profile_avatar = profile_data[3] or ""
+
+        st.subheader("👤 @" + profile_name)
+
+        if profile_avatar and os.path.exists(profile_avatar):
+            st.image(profile_avatar, width=150)
         else:
-            users = db.execute(
-                "SELECT id,username,bio FROM users WHERE id<>? ORDER BY id DESC LIMIT 30",
-                (my_id,)
-            ).fetchall()
+            st.markdown("### 👤")
 
-    for uid, username, bio in users:
-        with st.container(border=True):
-            st.write("@" + username)
-            st.caption(bio or "Bio yo‘q")
-            if st.button("Profilni ko‘rish", key=f"search_{uid}"):
-                st.session_state.view_profile = uid
-                st.session_state.page = "Profil"
+        st.write(profile_bio or "Hozircha ma’lumot yo‘q.")
+
+        followers = count_followers(profile_user_id)
+        following_count = count_following(profile_user_id)
+
+        with conn() as db:
+            post_count = db.execute(
+                "SELECT COUNT(*) FROM posts WHERE user_id=?",
+                (profile_user_id,)
+            ).fetchone()[0]
+
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Postlar", post_count)
+        col2.metric("Obunachilar", followers)
+        col3.metric("Obunalar", following_count)
+
+        if profile_user_id == my_id:
+
+            st.divider()
+            st.markdown("### ✏️ Profilni tahrirlash")
+
+            new_bio = st.text_area(
+                "O‘zingiz haqingizda",
+                value=my_bio
+            )
+
+            new_avatar = st.file_uploader(
+                "Profil rasmi",
+                type=["jpg", "jpeg", "png", "webp"],
+                key="profile_avatar_upload"
+            )
+
+            if st.button("Saqlash", use_container_width=True):
+
+                avatar_path = my_avatar
+
+                if new_avatar is not None:
+                    saved_path, saved_type = save_upload(new_avatar)
+                    if saved_path:
+                        avatar_path = saved_path
+
+                with conn() as db:
+                    db.execute(
+                        """
+                        UPDATE users
+                        SET bio=?, avatar=?
+                        WHERE id=?
+                        """,
+                        (new_bio.strip(), avatar_path, my_id)
+                    )
+
+                st.success("Profil yangilandi!")
                 st.rerun()
 
-# =========================
-# STORIES
-# =========================
+        else:
+            is_following = following(my_id, profile_user_id)
 
-elif page == "Stories":
-    st.header("⭕ Stories")
+            if is_following:
+                if st.button("Obunani bekor qilish"):
+                    with conn() as db:
+                        db.execute(
+                            """
+                            DELETE FROM follows
+                            WHERE follower_id=? AND following_id=?
+                            """,
+                            (my_id, profile_user_id)
+                        )
+                    st.rerun()
+            else:
+                if st.button("➕ Obuna bo‘lish"):
+                    with conn() as db:
+                        db.execute(
+                            """
+                            INSERT OR IGNORE INTO follows
+                            (follower_id, following_id)
+                            VALUES (?, ?)
+                            """,
+                            (my_id, profile_user_id)
+                        )
+
+                    send_notification(
+                        profile_user_id,
+                        my_name + " sizga obuna bo‘ldi."
+                    )
+                    st.rerun()
+
+        st.divider()
+        st.markdown("### 📷 Postlar")
+
+        with conn() as db:
+            user_posts = db.execute(
+                """
+                SELECT id, text, media, media_type, created
+                FROM posts
+                WHERE user_id=?
+                ORDER BY id DESC
+                """,
+                (profile_user_id,)
+            ).fetchall()
+
+        if not user_posts:
+            st.info("Hozircha postlar yo‘q.")
+
+        for post in user_posts:
+            with st.container(border=True):
+                if post[1]:
+                    st.write(post[1])
+
+                if post[2] and os.path.exists(post[2]):
+                    show_media(post[2], post[3])
+
+                st.caption(str(post[4] or ""))
+
+
+# ==============================
+# FOYDALANUVCHILARNI QIDIRISH
+# ==============================
+
+if page == "🔎 Qidiruv":
+
+    st.subheader("🔎 Foydalanuvchilar")
+
+    search_text = st.text_input(
+        "Login bo‘yicha qidiring",
+        placeholder="Masalan: sherzod"
+    )
+
+    if search_text.strip():
+
+        with conn() as db:
+            results = db.execute(
+                """
+                SELECT id, username, bio, avatar
+                FROM users
+                WHERE username LIKE ? AND id != ?
+                ORDER BY username
+                LIMIT 30
+                """,
+                ("%" + search_text.strip() + "%", my_id)
+            ).fetchall()
+
+        if not results:
+            st.info("Foydalanuvchi topilmadi.")
+
+        for person in results:
+            with st.container(border=True):
+                col1, col2 = st.columns([1, 4])
+
+                with col1:
+                    if person[3] and os.path.exists(person[3]):
+                        st.image(person[3], width=65)
+                    else:
+                        st.write("👤")
+
+                with col2:
+                    st.write("**@" + person[1] + "**")
+                    st.caption(person[2] or "")
+
+                    if st.button(
+                        "Profilni ko‘rish",
+                        key=f"search_profile_{person[0]}"
+                    ):
+                        st.session_state.profile_id = person[0]
+                        st.session_state.page = "👤 Profilim"
+                        st.rerun()
+
+
+# ==============================
+# HIKOYALAR
+# ==============================
+
+if page == "📸 Hikoyalar":
+
+    st.subheader("📸 Hikoyalar")
 
     story_upload = st.file_uploader(
-        "Story uchun rasm yoki video",
+        "Rasm yoki video tanlang",
         type=["jpg", "jpeg", "png", "webp", "mp4", "mov", "webm"],
         key="story_upload"
     )
 
-    if st.button("Story joylash"):
-        if story_upload:
-            path = save_upload(story_upload, UPLOAD_DIR)
-            kind = (
-                "video" if path.lower().endswith(
-                    (".mp4", ".mov", ".webm")
-                ) else "image"
-            )
-            with conn() as db:
-                db.execute(
-                    "INSERT INTO stories(user_id,media,media_type,created) VALUES(?,?,?,?)",
-                    (my_id, path, kind, datetime.now().isoformat())
-                )
-            st.success("Story joylandi!")
-            st.rerun()
-        else:
+    if st.button("Hikoya joylash", use_container_width=True):
+
+        if story_upload is None:
             st.warning("Avval rasm yoki video tanlang.")
+        else:
+            story_path, story_type = save_upload(story_upload)
+
+            if story_path:
+                with conn() as db:
+                    db.execute(
+                        """
+                        INSERT INTO stories
+                        (user_id, media, media_type)
+                        VALUES (?, ?, ?)
+                        """,
+                        (my_id, story_path, story_type)
+                    )
+
+                st.success("Hikoya joylandi!")
+                st.rerun()
 
     st.divider()
 
     with conn() as db:
-        stories = db.execute("""
-            SELECT stories.media,stories.media_type,stories.created,
-                   users.username,users.avatar
+        stories = db.execute(
+            """
+            SELECT stories.id, stories.user_id,
+                   stories.media, stories.media_type,
+                   stories.created, users.username
             FROM stories
             JOIN users ON users.id=stories.user_id
-            WHERE stories.created >= ?
+            WHERE datetime(stories.created) >=
+                  datetime('now', '-1 day')
             ORDER BY stories.id DESC
-        """, (
-            (datetime.now() - timedelta(hours=24)).isoformat(),
-        )).fetchall()
+            """
+        ).fetchall()
 
-    for media, kind, created, username, avatar in stories:
+    if not stories:
+        st.info("Hozircha hikoyalar yo‘q.")
+
+    for story in stories:
         with st.container(border=True):
-            st.write("@" + username)
-            show_media(media, kind)
+            st.markdown("**@" + story[5] + "**")
+            if story[2] and os.path.exists(story[2]):
+                show_media(story[2], story[3])
+            st.caption(str(story[4] or ""))
 
-# =========================
-# CHAT
-# =========================
 
-elif page == "Chat":
-    st.header("💬 Shaxsiy chat")
+# ==============================
+# XABARLAR
+# ==============================
+
+if page == "💬 Xabarlar":
+
+    st.subheader("💬 Shaxsiy xabarlar")
 
     with conn() as db:
-        users = db.execute(
-            "SELECT id,username FROM users WHERE id<>? ORDER BY username",
+        people = db.execute(
+            """
+            SELECT id, username
+            FROM users
+            WHERE id != ?
+            ORDER BY username
+            """,
             (my_id,)
         ).fetchall()
 
-    user_map = {username: uid for uid, username in users}
+    if not people:
+        st.info("Hozircha boshqa foydalanuvchilar yo‘q.")
+    else:
+        person_options = {
+            "@" + person[1]: person[0]
+            for person in people
+        }
 
-    if users:
-        names = list(user_map.keys())
-        selected = st.selectbox("Kimga yozasiz?", names)
+        selected_person = st.selectbox(
+            "Kimga yozmoqchisiz?",
+            list(person_options.keys())
+        )
 
-        receiver_id = user_map[selected]
+        receiver_id = person_options[selected_person]
 
-        if st.session_state.chat_user:
-            receiver_id = st.session_state.chat_user
-            selected_user = user_info(receiver_id)
-            if selected_user:
-                selected = selected_user[1]
+        with conn() as db:
+            chat_messages = db.execute(
+                """
+                SELECT sender_id, text, created
+                FROM messages
+                WHERE
+                    (sender_id=? AND receiver_id=?)
+                    OR
+                    (sender_id=? AND receiver_id=?)
+                ORDER BY id ASC
+                """,
+                (my_id, receiver_id, receiver_id, my_id)
+            ).fetchall()
 
-        st.subheader("@" + selected)
-with conn() as db:
-    db.execute(
-        "UPDATE users SET bio=?, avatar=? WHERE id=?",
-        (new_bio, new_avatar, my_id)
-    )
+        st.markdown("### Suhbat")
 
-st.success("Profil yangilandi!")
-st.rerun()
- 
+        for message in chat_messages:
+            if message[0] == my_id:
+                st.markdown("**Siz:** " + message[1])
+            else:
+                st.markdown(
+                    "**" + selected_person + ":** " + message[1]
+                )
+
+            st.caption(str(message[2] or ""))
+
+        message_text = st.text_input(
+            "Xabar yozing",
+            key="private_message"
+        )
+
+        if st.button("📨 Yuborish", use_container_width=True):
+
+            if message_text.strip():
+                with conn() as db:
+                    db.execute(
+                        """
+                        INSERT INTO messages
+                        (sender_id, receiver_id, text)
+                        VALUES (?, ?, ?)
+                        """,
+                        (my_id, receiver_id, message_text.strip())
+                    )
+
+                send_notification(
+                    receiver_id,
+                    my_name + " sizga xabar yubordi."
+                )
+
+                st.rerun()
+
+
+# ==============================
+# BILDIRISHNOMALAR
+# ==============================
+
+if page == "🔔 Bildirishnomalar":
+
+    st.subheader("🔔 Bildirishnomalar")
+
+    with conn() as db:
+        notifications = db.execute(
+            """
+            SELECT id, message, created, seen
+            FROM notifications
+            WHERE user_id=?
+            ORDER BY id DESC
+            LIMIT 50
+            """,
+            (my_id,)
+        ).fetchall()
+
+    if not notifications:
+        st.info("Hozircha bildirishnomalar yo‘q.")
+
+    for notice in notifications:
+        with st.container(border=True):
+            if not notice[3]:
+                st.markdown("🔵 **" + notice[1] + "**")
+            else:
+                st.write(notice[1])
+
+            st.caption(str(notice[2] or ""))
+
+    if notifications:
+        if st.button("Barchasini o‘qilgan deb belgilash"):
+            with conn() as db:
+                db.execute(
+                    """
+                    UPDATE notifications
+                    SET seen=1
+                    WHERE user_id=?
+                    """,
+                    (my_id,)
+                )
+
+            st.success("Barchasi o‘qildi.")
+            st.rerun()
+
+
+# ==============================
+# PASTKI QISM
+# ==============================
+
+st.divider()
+
+st.caption(
+    "⚡ SWER SOCIAL 3.0 | Hamjamiyat bilan bog‘laning"
+)
