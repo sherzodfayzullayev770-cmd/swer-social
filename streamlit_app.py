@@ -418,22 +418,24 @@ if page == "🏠 Bosh sahifa":
 
     with conn() as db:
         posts = db.execute(
-            """
-            SELECT
-                posts.id,
-                posts.user_id,
-                posts.caption,
-                posts.media,
-                posts.media_type,
-                posts.created_at,
-                users.username,
-                users.avatar
-            FROM posts
-            JOIN users ON users.id = posts.user_id
-            ORDER BY posts.id DESC
-            LIMIT 50
-            """
-        ).fetchall()
+    posts = db.execute(
+    """
+    SELECT
+        posts.id,
+        posts.user_id,
+        posts.text,
+        posts.media,
+        posts.media_type,
+        posts.created,
+        users.username,
+        users.avatar
+    FROM posts
+    JOIN users ON users.id = posts.user_id
+    ORDER BY posts.id DESC
+    LIMIT 50
+    """
+).fetchall()
+
 
     if not posts:
         st.info("Hozircha postlar yo‘q. Birinchi postni joylang!")
