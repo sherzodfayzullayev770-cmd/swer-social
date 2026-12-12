@@ -310,17 +310,18 @@ if st.session_state.user_id is None:
                 try:
                     with conn() as db:
                         db.execute(
-                            """INSERT INTO users
-                            (username, password, display_name, bio, avatar)
-                            VALUES (?, ?, ?, ?, ?)""",
-                            (
-                                new_user.strip(),
-                                make_password(new_pass),
-                                new_user.strip(),
-                                "",
-                                ""
-                            )
-                        )
+    """
+    INSERT INTO users (username, password, bio, avatar)
+    VALUES (?, ?, ?, ?)
+    """,
+    (
+        new_user.strip(),
+        make_password(new_pass),
+        "",
+        ""
+    )
+)
+                        
                     st.success("Hisob yaratildi! Endi kiring.")
                 except sqlite3.IntegrityError:
                     st.error("Bu login band. Boshqa login tanlang.")
