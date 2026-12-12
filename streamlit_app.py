@@ -694,6 +694,12 @@ elif page == "Chat":
                 selected = selected_user[1]
 
         st.subheader("@" + selected)
+with conn() as db:
+    db.execute(
+        "UPDATE users SET bio=?, avatar=? WHERE id=?",
+        (new_bio, new_avatar, my_id)
+    )
 
-        with conn() as db:
+st.success("Profil yangilandi!")
+st.rerun()
  
