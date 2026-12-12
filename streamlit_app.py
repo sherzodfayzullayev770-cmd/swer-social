@@ -700,4 +700,5 @@ elif page == "👤 Profil":
                     WHERE username=?
                     """, (bio_text, avatar_path, me))
 
-                st.success("Prof
+            st.success("Profil yangilandi!")
+st.rerun()
