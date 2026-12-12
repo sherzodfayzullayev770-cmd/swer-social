@@ -336,10 +336,10 @@ if not me:
     st.session_state.user_id = None
     st.rerun()
 
-my_id = me["id"]
-my_name = me["username"]
-my_bio = me["bio"] or ""
-my_avatar = me["avatar"] or ""
+my_id = me[0]
+my_name = me[1]
+my_bio = me[2] or ""
+my_avatar = me[3] or ""
 
 
 # YON MENYU
